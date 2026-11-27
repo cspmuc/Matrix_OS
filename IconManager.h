@@ -99,6 +99,12 @@ private:
     AnimatedGIF* gif = nullptr; 
 
     // --- Helper ---
+    size_t getCatalogJsonCapacity(size_t fileSize) {
+        size_t cap = (fileSize * 3) + 4096;
+        if (cap < 8192) cap = 8192;
+        return cap;
+    }
+
     uint32_t read32(const uint8_t* data, int offset) {
         return data[offset] | (data[offset+1] << 8) | (data[offset+2] << 16) | (data[offset+3] << 24);
     }
@@ -131,7 +137,7 @@ private:
     }
 
     // --- Laderoutinen ---
-    AnimatedIcon* loadAnimFromFS(String filename, String name) {
+    AnimatedIcon* loadAnimFromFS(const String& filename, const String& name) {
         if (!LittleFS.exists(filename)) return nullptr;
         File f = LittleFS.open(filename, "r");
         if (!f) return nullptr;
@@ -210,9 +216,11 @@ private:
         heap_caps_free(lineBuffer); f.close(); return anim;
     }
 
-    CachedIcon* loadBmpFile(String filename) {
+    CachedIcon* loadBmpFile(const String& filename) {
         if (!LittleFS.exists(filename)) return nullptr;
         File f = LittleFS.open(filename, "r");
+        if (!f) return nullptr;
+
         uint8_t header[54];
         if (f.read(header, 54) != 54) { f.close(); return nullptr; }
         
@@ -221,6 +229,7 @@ private:
         int32_t height = read32(header, 22);
         bool flipY = true;
         if (height < 0) { height = -height; flipY = false; }
+        if (width <= 0 || height <= 0) { f.close(); return nullptr; }
         
         CachedIcon* newIcon = new CachedIcon();
         newIcon->width = width; newIcon->height = height;
@@ -228,7 +237,11 @@ private:
         
         newIcon->pixels = (uint16_t*)heap_caps_malloc(numPixels * sizeof(uint16_t), MALLOC_CAP_SPIRAM);
         newIcon->alpha = (uint8_t*)heap_caps_malloc(numPixels * sizeof(uint8_t), MALLOC_CAP_SPIRAM);
-        if (!newIcon->pixels || !newIcon->alpha) { delete newIcon; f.close(); return nullptr; }
+        if (!newIcon->pixels || !newIcon->alpha) {
+            if (newIcon->pixels) heap_caps_free(newIcon->pixels);
+            if (newIcon->alpha) heap_caps_free(newIcon->alpha);
+            delete newIcon; f.close(); return nullptr;
+        }
 
         size_t lineSize = width * 4;
         uint8_t* lineBuffer = (uint8_t*)heap_caps_malloc(lineSize, MALLOC_CAP_SPIRAM);
@@ -381,7 +394,7 @@ private:
     }
 
     // --- 3. DIE SCHNELLE RAM-LADEFUNKTION ---
-    AnimatedIcon* loadAnimFromPngSheet(String name, String filename, int frameW, int delayMs, bool rotated = false) {
+    AnimatedIcon* loadAnimFromPngSheet(const String& name, const String& filename, int frameW, int delayMs, bool rotated = false) {
         if (!LittleFS.exists(filename)) return nullptr;
         if (!png) return nullptr; // Sicherheits-Check
         
@@ -518,12 +531,18 @@ private:
         int tileW = (sheet.tileW > 0) ? sheet.tileW : (imgW / cols);
         int tileH = (sheet.tileH > 0) ? sheet.tileH : tileW; 
 
+        if (tileW <= 0 || tileH <= 0) { png->close(); return nullptr; }
+
         CachedIcon* newIcon = new CachedIcon();
         newIcon->width = tileW; newIcon->height = tileH;
         newIcon->pixels = (uint16_t*)heap_caps_malloc(tileW * tileH * sizeof(uint16_t), MALLOC_CAP_SPIRAM);
         newIcon->alpha = (uint8_t*)heap_caps_malloc(tileW * tileH * sizeof(uint8_t), MALLOC_CAP_SPIRAM);
 
-        if (!newIcon->pixels || !newIcon->alpha) { delete newIcon; png->close(); return nullptr; }
+        if (!newIcon->pixels || !newIcon->alpha) {
+            if (newIcon->pixels) heap_caps_free(newIcon->pixels);
+            if (newIcon->alpha) heap_caps_free(newIcon->alpha);
+            delete newIcon; png->close(); return nullptr;
+        }
 
         PngExtractContext ctx;
         ctx.pixels = newIcon->pixels; ctx.alpha = newIcon->alpha;
@@ -546,26 +565,42 @@ private:
 
         if (!LittleFS.exists(sheet.filePath)) return nullptr;
         File f = LittleFS.open(sheet.filePath, "r");
-        uint8_t header[54]; f.read(header, 54);
+        if (!f) return nullptr;
+
+        uint8_t header[54];
+        if (f.read(header, 54) != 54) { f.close(); return nullptr; }
+
         uint32_t dataOffset = read32(header, 10);
         int32_t width = read32(header, 18);
         int32_t height = read32(header, 22);
         bool flipY = (height > 0);
         if (height < 0) height = -height;
         
-        int tileW = (sheet.tileW > 0) ? sheet.tileW : (width / sheet.cols);
+        int cols = (sheet.cols > 0) ? sheet.cols : 1;
+        int tileW = (sheet.tileW > 0) ? sheet.tileW : (width / cols);
         int tileH = (sheet.tileH > 0) ? sheet.tileH : tileW;
+        if (width <= 0 || height <= 0 || tileW <= 0 || tileH <= 0) { f.close(); return nullptr; }
         
         CachedIcon* newIcon = new CachedIcon();
         newIcon->width = tileW; newIcon->height = tileH;
         newIcon->pixels = (uint16_t*)heap_caps_malloc(tileW * tileH * sizeof(uint16_t), MALLOC_CAP_SPIRAM);
         newIcon->alpha = (uint8_t*)heap_caps_malloc(tileW * tileH * sizeof(uint8_t), MALLOC_CAP_SPIRAM);
+        if (!newIcon->pixels || !newIcon->alpha) {
+            if (newIcon->pixels) heap_caps_free(newIcon->pixels);
+            if (newIcon->alpha) heap_caps_free(newIcon->alpha);
+            delete newIcon; f.close(); return nullptr;
+        }
         
-        int startX = (index % sheet.cols) * tileW;
-        int startY = (index / sheet.cols) * tileH; 
+        int startX = (index % cols) * tileW;
+        int startY = (index / cols) * tileH; 
         
         size_t lineSize = tileW * 4; 
         uint8_t* lineBuffer = (uint8_t*)heap_caps_malloc(lineSize, MALLOC_CAP_SPIRAM);
+        if (!lineBuffer) {
+            heap_caps_free(newIcon->pixels);
+            heap_caps_free(newIcon->alpha);
+            delete newIcon; f.close(); return nullptr;
+        }
         
         for (int y = 0; y < tileH; y++) {
             int bmpRow = flipY ? (height - 1 - (startY + y)) : (startY + y);
@@ -712,7 +747,7 @@ private:
         return false;
     }
 
-    bool downloadAndConvert(String id, String targetFolder, bool forceAnim) {
+    bool downloadAndConvert(const String& id, const String& targetFolder, bool forceAnim) {
         if (WiFi.status() != WL_CONNECTED) return false;
         if (!png || !gif) return false;
 
@@ -728,61 +763,68 @@ private:
             if (f && downloadFile(url, f)) {
                 f.close();
                 File fRead = LittleFS.open("/temp_dl.dat", "r");
-                size_t fSize = fRead.size();
-                uint8_t* gifRamBuffer = (uint8_t*)heap_caps_malloc(fSize, MALLOC_CAP_SPIRAM);
-                
-                if (gifRamBuffer && fSize > 50) {
-                    fRead.read(gifRamBuffer, fSize); fRead.close();
-                    if (gif->open(gifRamBuffer, fSize, GIFDrawCallback)) {
-                        GIFINFO info;
-                        if (gif->getInfo(&info) && info.iFrameCount > 0) {
-                            int w = gif->getCanvasWidth(), h = gif->getCanvasHeight();
-                            int frames = info.iFrameCount;
-                            int totalH = h * frames;
-                            size_t stripSize = w * totalH * 4, canvasSize = w * h * 4;
-                            
-                            uint8_t* stripBuffer = (uint8_t*)heap_caps_malloc(stripSize, MALLOC_CAP_SPIRAM);
-                            uint8_t* canvasBuffer = (uint8_t*)heap_caps_malloc(canvasSize, MALLOC_CAP_SPIRAM);
-                            
-                            if (stripBuffer && canvasBuffer) {
-                                memset(stripBuffer, 0, stripSize); 
-                                GifConvertContext ctx = {canvasBuffer, w, h, 0, 0, 0, 0, 0}; 
-                                int prevDispose = 2;
+                if (fRead) {
+                    size_t fSize = fRead.size();
+                    uint8_t* gifRamBuffer = (fSize > 50) ? (uint8_t*)heap_caps_malloc(fSize, MALLOC_CAP_SPIRAM) : nullptr;
+                    
+                    if (gifRamBuffer) {
+                        fRead.read(gifRamBuffer, fSize); fRead.close();
+                        if (gif->open(gifRamBuffer, fSize, GIFDrawCallback)) {
+                            GIFINFO info;
+                            if (gif->getInfo(&info) && info.iFrameCount > 0) {
+                                int w = gif->getCanvasWidth(), h = gif->getCanvasHeight();
+                                int frames = info.iFrameCount;
+                                int totalH = h * frames;
+                                size_t stripSize = w * totalH * 4, canvasSize = w * h * 4;
                                 
-                                File fDly = LittleFS.open(dlyName, "w");
+                                uint8_t* stripBuffer = (uint8_t*)heap_caps_malloc(stripSize, MALLOC_CAP_SPIRAM);
+                                uint8_t* canvasBuffer = (uint8_t*)heap_caps_malloc(canvasSize, MALLOC_CAP_SPIRAM);
                                 
-                                for (int i=0; i<frames; i++) {
-                                    if (i % 10 == 0) yield(); 
-                                    ctx.frameIndex = i;
-                                    if (prevDispose == 2) memset(canvasBuffer, 0, canvasSize); 
+                                if (stripBuffer && canvasBuffer) {
+                                    memset(stripBuffer, 0, stripSize); 
+                                    GifConvertContext ctx = {canvasBuffer, w, h, 0, 0, 0, 0, 0}; 
+                                    int prevDispose = 2;
                                     
-                                    int frameDelayMs = 0;
-                                    gif->playFrame(false, &frameDelayMs, &ctx); 
-                                    if (frameDelayMs < 20) frameDelayMs = 100; 
+                                    File fDly = LittleFS.open(dlyName, "w");
                                     
-                                    if (fDly) {
-                                        uint16_t d = (uint16_t)frameDelayMs;
-                                        fDly.write((uint8_t*)&d, 2);
+                                    for (int i=0; i<frames; i++) {
+                                        if (i % 10 == 0) yield(); 
+                                        ctx.frameIndex = i;
+                                        if (prevDispose == 2) memset(canvasBuffer, 0, canvasSize); 
+                                        
+                                        int frameDelayMs = 0;
+                                        gif->playFrame(false, &frameDelayMs, &ctx); 
+                                        if (frameDelayMs < 20) frameDelayMs = 100; 
+                                        
+                                        if (fDly) {
+                                            uint16_t d = (uint16_t)frameDelayMs;
+                                            fDly.write((uint8_t*)&d, 2);
+                                        }
+                                        
+                                        memcpy(stripBuffer + (i*canvasSize), canvasBuffer, canvasSize);
+                                        prevDispose = ctx.dispose;
                                     }
+                                    if (fDly) fDly.close();
                                     
-                                    memcpy(stripBuffer + (i*canvasSize), canvasBuffer, canvasSize);
-                                    prevDispose = ctx.dispose;
+                                    File fOut = LittleFS.open(outName, "w");
+                                    if (fOut) {
+                                        writeBmpHeader(fOut, w, totalH);
+                                        for (int y = totalH - 1; y >= 0; y--) fOut.write(stripBuffer + (y * w * 4), w * 4);
+                                        fOut.close();
+                                        success = true;
+                                        Serial.println("[ICON] GIF Converted: " + outName);
+                                    }
                                 }
-                                if (fDly) fDly.close();
-                                gif->close();
-                                
-                                File fOut = LittleFS.open(outName, "w");
-                                writeBmpHeader(fOut, w, totalH);
-                                for (int y = totalH - 1; y >= 0; y--) fOut.write(stripBuffer + (y * w * 4), w * 4);
-                                fOut.close();
-                                success = true;
-                                Serial.println("[ICON] GIF Converted: " + outName);
-                                heap_caps_free(stripBuffer); heap_caps_free(canvasBuffer);
+                                if (stripBuffer) heap_caps_free(stripBuffer);
+                                if (canvasBuffer) heap_caps_free(canvasBuffer);
                             }
+                            gif->close();
                         }
+                        heap_caps_free(gifRamBuffer);
+                    } else {
+                        fRead.close();
                     }
-                    heap_caps_free(gifRamBuffer);
-                } else if(fRead) fRead.close();
+                }
             } else if (f) f.close();
             LittleFS.remove("/temp_dl.dat");
         }
@@ -842,16 +884,19 @@ public:
         if (!LittleFS.exists("/iconsan")) LittleFS.mkdir("/iconsan");
     }
     
-    String resolveAlias(String tag) {
+    String resolveAlias(const String& tag) {
         String result = "";
         if (LittleFS.exists("/catalog.json")) {
             File f = LittleFS.open("/catalog.json", "r");
             if (f) {
-                SpiRamJsonDocument* doc = new SpiRamJsonDocument(8192); 
-                if (!deserializeJson(*doc, f)) {
+                SpiRamJsonDocument* doc = new SpiRamJsonDocument(getCatalogJsonCapacity(f.size())); 
+                DeserializationError err = deserializeJson(*doc, f);
+                if (!err) {
                     if (doc->containsKey("aliases") && (*doc)["aliases"].containsKey(tag)) {
                         result = (*doc)["aliases"][tag].as<String>();
                     }
+                } else {
+                    Serial.printf("[ICON] catalog.json parse error in resolveAlias: %s (size=%u)\n", err.c_str(), (unsigned int)f.size());
                 }
                 delete doc; f.close();
             }
@@ -859,28 +904,31 @@ public:
         return result;
     }
 
-    CachedIcon* getIcon(String name) {
-        if (name.startsWith("ln:")) name = name.substring(3);
-        else if (name.startsWith("la:")) name = name.substring(3);
-        else if (name.startsWith("ic:")) name = name.substring(3);
+    CachedIcon* getIcon(const String& rawName) {
+        const char* cleanPtr = rawName.c_str();
+        if (strncmp(cleanPtr, "ln:", 3) == 0 || strncmp(cleanPtr, "la:", 3) == 0 || strncmp(cleanPtr, "ic:", 3) == 0) {
+            cleanPtr += 3;
+        }
 
         for (auto it = iconCache.begin(); it != iconCache.end(); ++it) {
-            if ((*it)->name == name) {
+            if ((*it)->name == cleanPtr) {
                 (*it)->lastUsed = millis();
                 if (it != iconCache.begin()) iconCache.splice(iconCache.begin(), iconCache, it);
                 return *it;
             }
         }
-        for(const String& bad : failedIcons) if (bad == name) return nullptr;
+        for(const String& bad : failedIcons) if (bad == cleanPtr) return nullptr;
 
+        String name(cleanPtr);
         CachedIcon* newIcon = nullptr;
         bool foundInCatalog = false;
 
         if (LittleFS.exists("/catalog.json")) {
             File f = LittleFS.open("/catalog.json", "r");
             if (f) {
-                SpiRamJsonDocument* doc = new SpiRamJsonDocument(8192);
-                if (!deserializeJson(*doc, f)) {
+                SpiRamJsonDocument* doc = new SpiRamJsonDocument(getCatalogJsonCapacity(f.size()));
+                DeserializationError err = deserializeJson(*doc, f);
+                if (!err) {
                     if (doc->containsKey("icons") && (*doc)["icons"].containsKey(name)) {
                         String sheetName = (*doc)["icons"][name]["sheet"].as<String>();
                         int sheetIndex = (*doc)["icons"][name]["index"].as<int>();
@@ -895,6 +943,8 @@ public:
                             newIcon = loadIconFromSheet(def, sheetIndex);
                         }
                     }
+                } else {
+                    Serial.printf("[ICON] catalog.json parse error in getIcon: %s (size=%u)\n", err.c_str(), (unsigned int)f.size());
                 }
                 if (doc) delete doc;
                 if (f) f.close();
@@ -930,24 +980,27 @@ public:
         return newIcon;
     }
 
-    AnimatedIcon* getAnimatedIcon(String id) {
-        if (id.startsWith("la:")) id = id.substring(3);
-        else if (id.startsWith("ln:")) id = id.substring(3);
-        else if (id.startsWith("an:")) id = id.substring(3);
+    AnimatedIcon* getAnimatedIcon(const String& rawId) {
+        const char* cleanPtr = rawId.c_str();
+        if (strncmp(cleanPtr, "la:", 3) == 0 || strncmp(cleanPtr, "ln:", 3) == 0 || strncmp(cleanPtr, "an:", 3) == 0) {
+            cleanPtr += 3;
+        }
 
         for (auto it = animCache.begin(); it != animCache.end(); ++it) {
-            if ((*it)->name == id) { (*it)->lastUsed = millis(); return *it; }
+            if ((*it)->name == cleanPtr) { (*it)->lastUsed = millis(); return *it; }
         }
-        for(const String& bad : failedIcons) if (bad == id) return nullptr;
+        for(const String& bad : failedIcons) if (bad == cleanPtr) return nullptr;
 
+        String id(cleanPtr);
         AnimatedIcon* anim = nullptr;
         bool foundInCatalog = false;
 
         if (LittleFS.exists("/catalog.json")) {
             File f = LittleFS.open("/catalog.json", "r");
             if (f) {
-                SpiRamJsonDocument* doc = new SpiRamJsonDocument(8192);
-                if (!deserializeJson(*doc, f)) {
+                SpiRamJsonDocument* doc = new SpiRamJsonDocument(getCatalogJsonCapacity(f.size()));
+                DeserializationError err = deserializeJson(*doc, f);
+                if (!err) {
                     if (doc->containsKey("animations") && (*doc)["animations"].containsKey(id)) {
                         String file = (*doc)["animations"][id]["file"].as<String>();
                         int frameW = (*doc)["animations"][id]["frame_width"] | 16;
@@ -959,6 +1012,8 @@ public:
                         
                         anim = loadAnimFromPngSheet(id, file, frameW, delayMs, rotated);
                     }
+                } else {
+                    Serial.printf("[ICON] catalog.json parse error in getAnimatedIcon: %s (size=%u)\n", err.c_str(), (unsigned int)f.size());
                 }
                 if (doc) delete doc;
                 if (f) f.close();
@@ -991,7 +1046,7 @@ public:
         return anim;
     }
 
-    void drawIcon(DisplayManager& display, int x, int y, String name, bool scaleTo16 = false) {
+    void drawIcon(DisplayManager& display, int x, int y, const String& name, bool scaleTo16 = false) {
         CachedIcon* icon = getIcon(name); 
         if (!icon) return; 
         
@@ -1008,7 +1063,7 @@ public:
         }
     }
 
-    void drawAnimatedIcon(DisplayManager& display, int x, int y, String id) {
+    void drawAnimatedIcon(DisplayManager& display, int x, int y, const String& id) {
         AnimatedIcon* anim = getAnimatedIcon(id);
         if (!anim) { display.drawPixel(x, y, display.color565(255, 0, 0)); return; }
 
@@ -1042,17 +1097,17 @@ public:
         }
     }
 
-    int getAnimWidth(String id) {
+    int getAnimWidth(const String& id) {
         AnimatedIcon* anim = getAnimatedIcon(id);
         if (anim) return (anim->width == 8) ? 16 : anim->width; 
         return 16; 
     }
     
-    int getIconWidth(String name) {
+    int getIconWidth(const String& name) {
         CachedIcon* i = getIcon(name);
         return i ? (i->width == 8 ? 16 : i->width) : 16; 
     }
-    int getIconHeight(String name) {
+    int getIconHeight(const String& name) {
         CachedIcon* i = getIcon(name);
         return i ? (i->height == 8 ? 16 : i->height) : 16; 
     }
