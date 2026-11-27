@@ -4,12 +4,22 @@
 
 class WeatherRenderer {
 private:
-    uint16_t cYellow, cGold, cOrange, cBlue, cWhite, cLightGray, cDarkGray, cRain, cRed, cGreenLeaf, cMoon, cWindArrow;
+    enum class PrecipType : uint8_t {
+        RAINY,
+        POURING,
+        SNOWY,
+        SNOWY_RAINY,
+        HAIL
+    };
+
+    uint16_t cYellow, cGold, cOrange, cBlue, cWhite, cLightGray, cDarkGray, cRain, cRed, cGreenLeaf, cMoon, cWindArrow, cHail, cHailDark;
+    bool colorsInitialized = false;
     
     // --- NEU: Globaler Zufalls-Offset für die Animationen ---
     int animOffset = 0; 
 
     void initColors(DisplayManager& d) {
+        if (colorsInitialized) return;
         cYellow = d.color565(255, 220, 0);
         cGold = d.color565(255, 180, 0);
         cOrange = d.color565(255, 120, 0);
@@ -21,7 +31,10 @@ private:
         cRed = d.color565(255, 50, 50);
         cGreenLeaf = d.color565(50, 200, 50);
         cMoon = d.color565(180, 180, 130); 
-        cWindArrow = d.color565(255, 120, 120); 
+        cWindArrow = d.color565(255, 120, 120);
+        cHail = d.color565(180, 230, 255);
+        cHailDark = d.color565(90, 150, 220);
+        colorsInitialized = true;
     }
 
     uint16_t getPulseColor(DisplayManager& d, uint16_t color1, uint16_t color2, int f, int totalFrames) {
@@ -112,38 +125,73 @@ private:
         d.drawLine(cxL, cy + rSide, cxR, cy + rSide, cShadow);
     }
 
-    void drawPrecipitation(DisplayManager& d, int x, int y, int s, int f, String type) {
+    void drawPrecipitation(DisplayManager& d, int x, int y, int s, int f, PrecipType type) {
         int startY = y + s * 0.55;
         float fallDist = s * 0.45; 
         
-        if (type == "rainy") {
-            for(int i = 0; i < 3; i++) {
-                int dropX = x + s * 0.25 + (i * (s * 0.25));
-                float t = ((f + (i * 5)) % 16) / 16.0f; 
-                int dropY = startY + (t * fallDist);
-                
-                d.drawLine(dropX, dropY, dropX, dropY + 1, cRain); 
-            }
-        } else if (type == "pouring") {
-            for(int i = 0; i < 5; i++) {
-                int dropXStart = x + s * 0.15 + (i * (s * 0.15));
-                float t = ((f + (i * 3)) % 16) / 16.0f; 
-                
-                int dropX = dropXStart + (t * s * 0.1f); 
-                int dropY = startY + (t * fallDist);
-                
-                d.drawLine(dropX, dropY, dropX + 1, dropY + 2, cRain); 
-            }
-        } else if (type == "snowy") {
-            for(int i = 0; i < 4; i++) {
-                float t = ((f + (i * 4)) % 16) / 16.0f; 
-                int flakeY = startY + (t * fallDist);
-                
-                float sway = sin(t * 2.0f * PI) * (s * 0.1f); 
-                int flakeX = x + s * 0.2 + (i * (s * 0.2)) + sway; 
-                
-                d.drawPixel(flakeX, flakeY, cWhite);
-            }
+        switch (type) {
+            case PrecipType::RAINY:
+                for(int i = 0; i < 3; i++) {
+                    int dropX = x + s * 0.25 + (i * (s * 0.25));
+                    float t = ((f + (i * 5)) % 16) / 16.0f; 
+                    int dropY = startY + (t * fallDist);
+                    
+                    d.drawLine(dropX, dropY, dropX, dropY + 1, cRain); 
+                }
+                break;
+
+            case PrecipType::POURING:
+                for(int i = 0; i < 5; i++) {
+                    int dropXStart = x + s * 0.15 + (i * (s * 0.15));
+                    float t = ((f + (i * 3)) % 16) / 16.0f; 
+                    
+                    int dropX = dropXStart + (t * s * 0.1f); 
+                    int dropY = startY + (t * fallDist);
+                    
+                    d.drawLine(dropX, dropY, dropX + 1, dropY + 2, cRain); 
+                }
+                break;
+
+            case PrecipType::SNOWY:
+                for(int i = 0; i < 4; i++) {
+                    float t = ((f + (i * 4)) % 16) / 16.0f; 
+                    int flakeY = startY + (t * fallDist);
+                    
+                    float sway = sin(t * 2.0f * PI) * (s * 0.1f); 
+                    int flakeX = x + s * 0.2 + (i * (s * 0.2)) + sway; 
+                    
+                    d.drawPixel(flakeX, flakeY, cWhite);
+                }
+                break;
+
+            case PrecipType::SNOWY_RAINY:
+                for(int i = 0; i < 4; i++) {
+                    float t = ((f + (i * 4)) % 16) / 16.0f;
+                    int py = startY + (t * fallDist);
+                    float baseX = x + s * 0.18f + (i * (s * 0.21f));
+                    
+                    if (i % 2 == 0) {
+                        d.drawLine(baseX, py, baseX, py + 1, cRain);
+                    } else {
+                        float sway = sin(t * 2.0f * PI) * (s * 0.08f);
+                        d.drawPixel(baseX + sway, py, cWhite);
+                    }
+                }
+                break;
+
+            case PrecipType::HAIL:
+                for(int i = 0; i < 3; i++) {
+                    float t = (((f * 4) + (i * 5)) % 16) / 16.0f;
+                    int hailX = x + (int)(s * 0.25f) + (int)(i * (s * 0.25f)) - 1;
+                    int hailY = startY + (int)(t * (fallDist - 2.0f));
+                    
+                    d.fillRect(hailX, hailY, 3, 3, cHail);
+                    d.drawPixel(hailX, hailY, cWhite);
+                    d.drawPixel(hailX + 2, hailY + 1, cHailDark);
+                    d.drawPixel(hailX + 1, hailY + 2, cHailDark);
+                    d.drawPixel(hailX + 2, hailY + 2, cHailDark);
+                }
+                break;
         }
     }
 
@@ -154,6 +202,31 @@ private:
             d.drawLine(cx, cy, cx - 3, cy + s*0.2, cL);
             d.drawLine(cx - 3, cy + s*0.2, cx + 2, cy + s*0.2, cL);
             d.drawLine(cx + 2, cy + s*0.2, cx - 2, cy + s*0.4, cL);
+        }
+    }
+
+    void drawWindLines(DisplayManager& d, int x, int y, int s, int f) {
+        for (int i = 0; i < 4; i++) {
+            int lineY = y + (int)(s * 0.20f) + (int)(i * (s * 0.20f));
+            float t = ((f + (i * 4)) % 16) / 16.0f;
+            int length = (i % 2 == 0) ? (int)(s * 0.45f) : (int)(s * 0.30f);
+            if (length < 4) length = 4;
+
+            int headX = x + (int)(t * (s + length));
+            int tailX = headX - length;
+
+            int drawStart = (tailX < x) ? x : tailX;
+            int drawEnd = (headX > x + s - 1) ? (x + s - 1) : headX;
+
+            if (drawEnd >= drawStart) {
+                uint8_t bright = 60 + (uint8_t)(sin(t * PI) * 195.0f);
+                uint16_t windC = d.color565((uint8_t)(bright * 0.85f), (uint8_t)(bright * 0.95f), bright);
+                d.drawFastHLine(drawStart, lineY, drawEnd - drawStart + 1, windC);
+
+                if (headX >= x && headX <= x + s - 1) {
+                    d.drawPixel(headX, lineY, d.color565(bright, bright, bright));
+                }
+            }
         }
     }
 
@@ -377,7 +450,7 @@ public:
         }
     }
 
-    void drawWeatherIcon(DisplayManager& display, int x, int y, int size, String cond, int frame) {
+    void drawWeatherIcon(DisplayManager& display, int x, int y, int size, const String& cond, int frame) {
         initColors(display);
         // Position + Echter Zufall kombinieren
         int f = (frame + (x * 37 + y * 17) + animOffset) % 16; 
@@ -393,22 +466,30 @@ public:
             drawCloud(display, x + size*0.1, y + size*0.2, size*0.8, f, true, true, 0.4f, true);
         } else if (cond == "rainy") {
             drawCloud(display, x, y - size*0.1, size, f, false); 
-            drawPrecipitation(display, x, y, size, f, "rainy");
+            drawPrecipitation(display, x, y, size, f, PrecipType::RAINY);
         } else if (cond == "pouring") {
             drawCloud(display, x, y - size*0.1, size, f, true, false, 0.5f);
-            drawPrecipitation(display, x, y, size, f, "pouring");
+            drawPrecipitation(display, x, y, size, f, PrecipType::POURING);
         } else if (cond == "snowy") {
             drawCloud(display, x, y - size*0.1, size, f, false);
-            drawPrecipitation(display, x, y, size, f, "snowy");
+            drawPrecipitation(display, x, y, size, f, PrecipType::SNOWY);
+        } else if (cond == "snowy-rainy") {
+            drawCloud(display, x, y - size*0.1, size, f, false);
+            drawPrecipitation(display, x, y, size, f, PrecipType::SNOWY_RAINY);
+        } else if (cond == "hail") {
+            drawCloud(display, x, y - size*0.1, size, f, true, false, 0.5f);
+            drawPrecipitation(display, x, y, size, f, PrecipType::HAIL);
         } else if (cond == "lightning") {
             drawCloud(display, x, y - size*0.1, size, f, true, true, 1.0f);
             int swayOffset = sin(f * (2.0f * PI / 16.0f)) * (size * 0.05f);
             drawLightning(display, x, y, size, f, swayOffset);
-        } else if (cond == "lightning-rain") {
+        } else if (cond == "lightning-rainy" || cond == "lightning-rain") {
             drawCloud(display, x, y - size*0.1, size, f, true);
-            drawPrecipitation(display, x, y, size, f, "pouring"); 
+            drawPrecipitation(display, x, y, size, f, PrecipType::POURING); 
             drawLightning(display, x, y, size, f);
         } else if (cond == "windy") {
+            drawWindLines(display, x, y, size, f);
+        } else if (cond == "windy-variant") {
             drawBlowingCloud(display, x, y, size, f);
         } else if (cond == "fog") {
             drawFogRedesign(display, x, y, size, f);
