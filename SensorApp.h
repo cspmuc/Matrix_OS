@@ -19,6 +19,11 @@ struct SensorPage {
     unsigned long lastReceived;
     int priority; // <--- NEU: Prio der Seite
     std::vector<SensorItem> items;
+
+    // Vorformatierte RichText-Strings & Animations-Flag (keine Heap-Allokation im Render-Loop)
+    String cachedTitle;
+    std::vector<String> cachedContents;
+    bool hasAnimation = false;
 };
 
 class SensorApp : public App {
@@ -27,10 +32,50 @@ private:
     std::map<String, SensorPage> pages;
     std::map<String, SensorPage>::iterator currentPageIt;
     unsigned long lastPageSwitch = 0;
-    const int SWITCH_DELAY = 8000; 
+    unsigned long lastAnimFrame = 0;
+    const unsigned long SWITCH_DELAY = 8000UL;
+    const unsigned long ANIM_FRAME_DELAY = 50UL; // 20 FPS für animierte Icons statt 100 FPS
 
     bool needsRedraw = true;
     bool cycleComplete = false; // <--- NEU: Merker für Durchlauf
+
+    // Feste Strings als Member (vermeidet temporäre String-Konstruktionen pro Frame)
+    const String fontSmall = "Small";
+    const String fontMedium = "Medium";
+    const String msgNoData = "{c:muted}No Sensor Data";
+
+    void buildPageCache(SensorPage& p) {
+        p.cachedTitle = "";
+        p.cachedTitle.reserve(9 + p.title.length());
+        p.cachedTitle += "{c:peach}";
+        p.cachedTitle += p.title;
+
+        p.hasAnimation = false;
+        p.cachedContents.resize(p.items.size());
+
+        for (size_t i = 0; i < p.items.size(); i++) {
+            const SensorItem& item = p.items[i];
+            if (!p.hasAnimation && (item.icon.indexOf("la:") != -1 || item.icon.indexOf("an:") != -1 ||
+                item.text.indexOf("{la:") != -1 || item.text.indexOf("{an:") != -1)) {
+                p.hasAnimation = true;
+            }
+
+            String& content = p.cachedContents[i];
+            content = "";
+            size_t needed = item.text.length() + (item.icon.length() > 0 ? item.icon.length() + 3 : 0) + (p.layoutType == 1 ? 3 : 0);
+            content.reserve(needed);
+
+            if (item.icon.length() > 0) {
+                content += "{";
+                content += item.icon;
+                content += "} ";
+            }
+            if (p.layoutType == 1) {
+                content += "{b}";
+            }
+            content += item.text;
+        }
+    }
 
 public:
     SensorApp() { currentPageIt = pages.begin(); }
@@ -38,6 +83,7 @@ public:
     void onActive() override {
         cycleComplete = false;
         lastPageSwitch = millis();
+        lastAnimFrame = 0;
         if (!pages.empty()) {
             currentPageIt = pages.begin(); 
         }
@@ -63,13 +109,27 @@ public:
     }
 
     // NEU: Parameter int priority hinzugefügt
-    void updatePage(String id, String title, int ttl, int priority, const std::vector<SensorItem>& newItems) {
+    void updatePage(const String& id, const String& title, int ttl, int priority, const std::vector<SensorItem>& newItems) {
+        bool wasEmpty = pages.empty();
         SensorPage& p = pages[id];
-        p.title = title; p.ttl = ttl; p.priority = priority; p.items = newItems; p.lastReceived = millis();
+        p.title = title;
+        p.ttl = (ttl > 0) ? (unsigned long)ttl : 1UL;
+        p.priority = priority;
+        p.items = newItems;
+        p.lastReceived = millis();
         if (newItems.size() == 1) p.layoutType = 1; 
         else if (newItems.size() == 2) p.layoutType = 2; 
         else p.layoutType = 4; 
-        if (pages.size() == 1) currentPageIt = pages.begin();
+
+        buildPageCache(p);
+
+        if (wasEmpty || pages.size() == 1) {
+            currentPageIt = pages.begin();
+            if (wasEmpty) {
+                lastPageSwitch = millis();
+                cycleComplete = false;
+            }
+        }
         
         needsRedraw = true;
     }
@@ -81,7 +141,7 @@ public:
         auto it = pages.begin();
         bool listChanged = false;
         while (it != pages.end()) {
-            if (now - it->second.lastReceived > (it->second.ttl * 1000)) {
+            if (now - it->second.lastReceived > (it->second.ttl * 1000UL)) {
                 bool isCurrent = (it == currentPageIt);
                 it = pages.erase(it); 
                 listChanged = true;
@@ -91,31 +151,34 @@ public:
                 }
             } else { ++it; }
         }
-        if (listChanged) needsRedraw = true;
+        if (listChanged) {
+            needsRedraw = true;
+            if (pages.empty()) lastPageSwitch = now;
+        }
 
         // 2. Leere Liste
         if (pages.empty()) {
             // NEU: Zeige "No Data" für mindestens 3 Sekunden, anstatt sofort abzubrechen
-            if (now - lastPageSwitch > 3000) {
+            if (now - lastPageSwitch > 3000UL) {
                 cycleComplete = true; 
             }
 
             if (force || needsRedraw) {
                 display.clear();
-                richText.drawCentered(display, 39, "{c:muted}No Sensor Data", "Small");
+                richText.drawCentered(display, 39, msgNoData, fontSmall);
                 needsRedraw = false;
                 return true;
             }
             return false;
         }
 
-// --- Dynamische Anzeigedauer berechnen ---
+        // --- Dynamische Anzeigedauer berechnen ---
         unsigned long currentDelay = SWITCH_DELAY;
         if (currentPageIt != pages.end()) {
             if (currentPageIt->second.priority == 1) {
-                currentDelay = SWITCH_DELAY * 2.0; // Prio 1: 100% länger (doppelte Zeit)
+                currentDelay = SWITCH_DELAY * 2UL; // Prio 1: 100% länger (doppelte Zeit)
             } else if (currentPageIt->second.priority == 2) {
-                currentDelay = SWITCH_DELAY * 1.5; // Prio 2: 50% länger
+                currentDelay = (SWITCH_DELAY * 3UL) / 2UL; // Prio 2: 50% länger
             }
         }
 
@@ -142,25 +205,17 @@ public:
         }
         if (currentPageIt == pages.end()) currentPageIt = pages.begin(); // Fallback Sicherheit
 
-        // --- NEU: Animations-Check ---
-        // Wir prüfen, ob die aktuell angezeigte Seite ein animiertes Icon ("la:") enthält.
-        // --- NEU: Animations-Check ---
-        bool hasAnimation = false;
-        if (currentPageIt != pages.end()) {
-            for (const auto& item : currentPageIt->second.items) {
-                // NEU: Reagiert jetzt auch auf das "an:" Präfix!
-                if (item.icon.indexOf("la:") != -1 || item.icon.indexOf("an:") != -1 || 
-                    item.text.indexOf("{la:") != -1 || item.text.indexOf("{an:") != -1) {
-                    hasAnimation = true;
-                    break;
-                }
-            }
-        }
+        // --- Animations-Check (vorberechnet in updatePage) ---
+        bool hasAnimation = (currentPageIt != pages.end()) ? currentPageIt->second.hasAnimation : false;
+        bool animTick = hasAnimation && (now - lastAnimFrame >= ANIM_FRAME_DELAY);
 
         // 4. Update Check
-        // Wenn ein animiertes Icon da ist, ignorieren wir das Caching und zeichnen jeden Frame neu!
-        if (!force && !needsRedraw && !hasAnimation) {
+        // Animierte Seiten werden sauber auf 20 FPS gedrosselt statt mit 100 FPS zu laufen
+        if (!force && !needsRedraw && !animTick) {
             return false; 
+        }
+        if (hasAnimation) {
+            lastAnimFrame = now;
         }
 
         // 5. Zeichnen
@@ -170,7 +225,7 @@ public:
             drawPage(display, currentPageIt->second);
         }
         
-// Page Indicators
+        // Page Indicators
         if (pages.size() > 1) {
             int totalW = pages.size() * 4; 
             int startX = (M_WIDTH - totalW) / 2;
@@ -202,43 +257,27 @@ public:
     }
 
 private:
-    void drawPage(DisplayManager& display, SensorPage& p) {
-        richText.drawCentered(display, 12, "{c:peach}" + p.title, "Small");
+    void drawPage(DisplayManager& display, const SensorPage& p) {
+        richText.drawCentered(display, 12, p.cachedTitle, fontSmall);
         display.drawFastHLine(0, 15, M_WIDTH, display.color565(50, 50, 50));
         
-        if (p.layoutType == 1 && p.items.size() > 0) {
-            SensorItem& item = p.items[0];
-            uint16_t color = richText.getColorByName(display, item.color);
-            
-            String content = "";
-            if(item.icon != "") content += "{" + item.icon + "} ";
-            content += "{b}" + item.text;
-            
-            richText.drawCentered(display, 46, content, "Medium", color);
+        if (p.layoutType == 1 && !p.items.empty()) {
+            uint16_t color = richText.getColorByName(display, p.items[0].color);
+            richText.drawCentered(display, 46, p.cachedContents[0], fontMedium, color);
             
         } else if (p.layoutType == 2) {
-             int yPos = 33;
-            for (const auto& item : p.items) {
-                uint16_t color = richText.getColorByName(display, item.color);
-                String content = "";
-                if(item.icon != "") content += "{" + item.icon + "} ";
-                content += item.text; 
-                richText.drawCentered(display, yPos, content, "Medium", color);
+            int yPos = 33;
+            for (size_t i = 0; i < p.items.size(); i++) {
+                uint16_t color = richText.getColorByName(display, p.items[i].color);
+                richText.drawCentered(display, yPos, p.cachedContents[i], fontMedium, color);
                 yPos += 22; 
             }
         } else {
-             int i = 0;
-            for (const auto& item : p.items) {
-                if (i > 3) break; 
-                uint16_t color = richText.getColorByName(display, item.color);
+            for (size_t i = 0; i < p.items.size() && i < 4; i++) {
+                uint16_t color = richText.getColorByName(display, p.items[i].color);
                 int row = i / 2; int col = i % 2;
                 int xBase = col * 64; int yBase = 31 + (row * 22); 
-                
-                String content = "";
-                if(item.icon != "") content += "{" + item.icon + "} ";
-                content += item.text; 
-                richText.drawString(display, xBase + 4, yBase, content, "Small", color);
-                i++;
+                richText.drawString(display, xBase + 4, yBase, p.cachedContents[i], fontSmall, color);
             }
         }
     }
