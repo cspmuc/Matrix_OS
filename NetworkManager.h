@@ -55,62 +55,62 @@ private:
     int lastSavedBrightness = 150; 
 
     void handleMqttMessage(char* topic, byte* payload, unsigned int length) {
-        String t = String(topic);
-        
+        // Einfache Text-Kommandos direkt ohne JSON-Allokation und ohne Heap-Strings verarbeiten
+        if (strcmp(topic, "matrix/cmd/power") == 0) {
+            if (length == 3 && strncmp((const char*)payload, "OFF", 3) == 0) {
+                if (brightnessRef > 0) lastSavedBrightness = brightnessRef; 
+                brightnessRef = 0;
+            }
+            else if (length == 2 && strncmp((const char*)payload, "ON", 2) == 0 && brightnessRef == 0) {
+                brightnessRef = (lastSavedBrightness > 0) ? lastSavedBrightness : conf.system.startup_brightness;
+            }
+            publishState();
+            return;
+        }
+
         SpiRamJsonDocument* doc = new SpiRamJsonDocument(8192);
         DeserializationError error = deserializeJson(*doc, payload, length);
         
         if (error) {
-             String msg = "";
-             for (int i = 0; i < length; i++) msg += (char)payload[i];
-             if (t == "matrix/cmd/power") {
-                if (msg == "OFF") {
-                    if (brightnessRef > 0) lastSavedBrightness = brightnessRef; 
-                    brightnessRef = 0;
-                }
-                else if (msg == "ON" && brightnessRef == 0) {
-                    brightnessRef = (lastSavedBrightness > 0) ? lastSavedBrightness : conf.system.startup_brightness;
-                }
-                publishState();
-             }
              // --- NEU: Trigger via purem Text-Payload ---
-             if (t == "matrix/cmd/sysinfo") {
+             if (strcmp(topic, "matrix/cmd/sysinfo") == 0) {
                  triggerSysInfo(300); // 5 Minuten Fallback
-                 Serial.println("MQTT: SysInfo Overlay triggered (Text Payload)");
+                 Serial.println(F("MQTT: SysInfo Overlay triggered (Text Payload)"));
              }
              delete doc;
              return;
         }
         
-        if (t == "matrix/cmd/brightness" && doc->containsKey("val")) {
+        if (strcmp(topic, "matrix/cmd/brightness") == 0 && doc->containsKey("val")) {
             brightnessRef = (*doc)["val"].as<int>();
             if (brightnessRef > 0) lastSavedBrightness = brightnessRef; 
             publishState();
         }
-
-        if (t == "matrix/cmd/app" && doc->containsKey("app")) {
-            String newApp = (*doc)["app"];
-            if (newApp == "wordclock") currentAppRef = WORDCLOCK;
-            else if (newApp == "sensors") currentAppRef = SENSORS;
-            else if (newApp == "testpattern") currentAppRef = TESTPATTERN;
-            else if (newApp == "ticker") currentAppRef = TICKER;
-            else if (newApp == "plasma") currentAppRef = PLASMA;
-            else if (newApp == "weather") currentAppRef = WEATHER; 
-            else if (newApp == "pong") currentAppRef = PONG;   
-            else if (newApp == "off") currentAppRef = OFF;
-            else if (newApp == "auto") currentAppRef = AUTO; 
+        else if (strcmp(topic, "matrix/cmd/app") == 0 && doc->containsKey("app")) {
+            const char* newApp = (*doc)["app"] | "";
+            if (strcmp(newApp, "wordclock") == 0) currentAppRef = WORDCLOCK;
+            else if (strcmp(newApp, "sensors") == 0) currentAppRef = SENSORS;
+            else if (strcmp(newApp, "testpattern") == 0) currentAppRef = TESTPATTERN;
+            else if (strcmp(newApp, "ticker") == 0) currentAppRef = TICKER;
+            else if (strcmp(newApp, "plasma") == 0) currentAppRef = PLASMA;
+            else if (strcmp(newApp, "weather") == 0) currentAppRef = WEATHER; 
+            else if (strcmp(newApp, "pong") == 0) currentAppRef = PONG;   
+            else if (strcmp(newApp, "off") == 0) currentAppRef = OFF;
+            else if (strcmp(newApp, "auto") == 0) currentAppRef = AUTO; 
             publishState(); 
             
-            queueOverlay("Modus: " + newApp, 10, "cyan", 30);
+            char ovlBuf[32];
+            snprintf(ovlBuf, sizeof(ovlBuf), "Modus: %s", newApp);
+            queueOverlay(ovlBuf, 10, "cyan", 30);
         }     
-        if (t == "matrix/cmd/overlay") {
+        else if (strcmp(topic, "matrix/cmd/overlay") == 0) {
              String msg = (*doc)["msg"] | "";
              int dur = (*doc)["duration"] | 5;    
              String col = (*doc)["color"] | "white";
              int speed = (*doc)["speed"] | 30; 
              bool urgent = (*doc)["urgent"] | false;
              
-             Serial.print("MQTT Overlay: "); Serial.println(msg);
+             Serial.print(F("MQTT Overlay: ")); Serial.println(msg);
              
              if (msg.length() > 0) {
                  if (urgent) {
@@ -120,21 +120,20 @@ private:
                  }
              }
         }
-        if (t == "matrix/cmd/animation" && doc->containsKey("anim")) {
-            String anim = (*doc)["anim"];
+        else if (strcmp(topic, "matrix/cmd/animation") == 0 && doc->containsKey("anim")) {
+            const char* anim = (*doc)["anim"] | "";
             int dur = (*doc)["duration"] | 3; 
-            if (anim == "ghost_eyes") {
+            if (strcmp(anim, "ghost_eyes") == 0) {
                 queueAnimation(OVL_ANIM_GHOST, dur);
             }
         }
         // --- NEU: SysInfo Trigger mit JSON Payload ---
-        if (t == "matrix/cmd/sysinfo") {
+        else if (strcmp(topic, "matrix/cmd/sysinfo") == 0) {
             int dur = (*doc)["duration"] | 300; // Standard 5 Minuten (300s)
             triggerSysInfo(dur);
-            Serial.println("MQTT: SysInfo Overlay triggered (JSON Payload)");
+            Serial.println(F("MQTT: SysInfo Overlay triggered (JSON Payload)"));
         }
-        
-        if (t == "matrix/cmd/sensor_page") {
+        else if (strcmp(topic, "matrix/cmd/sensor_page") == 0) {
             String id = (*doc)["id"] | "default";
             String title = (*doc)["title"] | "INFO";
             int ttl = (*doc)["ttl"] | 60; 
@@ -142,6 +141,7 @@ private:
             
             std::vector<SensorItem> items;
             JsonArray jsonItems = (*doc)["items"].as<JsonArray>();
+            items.reserve(jsonItems.size());
             for (JsonObject item : jsonItems) {
                 SensorItem si;
                 si.icon = item["icon"] | "";
@@ -151,9 +151,10 @@ private:
             }
             if (!items.empty()) sensorAppRef.updatePage(id, title, ttl, prio, items);
         }
-        if (t == "matrix/data/weather") { 
+        else if (strcmp(topic, "matrix/data/weather") == 0) { 
             weatherApp.updateData(doc);
         }
+
         delete doc;
     }
 
@@ -170,9 +171,9 @@ private:
             dns.fromString(conf.network.static_dns);
             
             if (!WiFi.config(ip, gateway, subnet, dns)) {
-                Serial.println("Network: Failed to configure Static IP");
+                Serial.println(F("Network: Failed to configure Static IP"));
             } else {
-                Serial.println("Network: Static IP configured");
+                Serial.println(F("Network: Static IP configured"));
             }
         }
     }
@@ -215,12 +216,12 @@ public:
 
         if (!otaInitialized) {
             setupOTA();
-            
-            if (MDNS.begin(conf.network.hostname.c_str())) {
-                Serial.print("mDNS responder started: ");
-                Serial.print(conf.network.hostname);
-                Serial.println(".local");
-            }
+            // ArduinoOTA.begin() startet den mDNS-Responder bereits intern mit dem Hostnamen
+            // und registriert _arduino._tcp. Hier nur noch den HTTP-Service für das Webinterface ergänzen.
+            MDNS.addService("http", "tcp", 80);
+            Serial.print(F("mDNS & OTA active: "));
+            Serial.print(conf.network.hostname);
+            Serial.println(F(".local"));
             
             otaInitialized = true;
         }
@@ -241,6 +242,7 @@ public:
     void setupOTA() {
         ArduinoOTA.setHostname(conf.network.hostname.c_str());
         ArduinoOTA.setPassword(conf.system.ota_password.c_str());
+        ArduinoOTA.setMdnsEnabled(true);
 
         ArduinoOTA.onStart([this]() { 
             displayRef.setAppFade(1.0);
@@ -259,7 +261,7 @@ public:
         });
 
         ArduinoOTA.onProgress([this](unsigned int progress, unsigned int total) {
-            int p = (progress / (total / 100));
+            int p = (total > 0) ? (int)((progress * 100ULL) / total) : 0;
             static int lastP = -1; 
             
             if (p != lastP) {
@@ -272,8 +274,9 @@ public:
                 displayRef.drawRect(14, 28, 102, 12, displayRef.color565(100, 100, 100)); 
                 displayRef.fillRect(15, 29, w, 10, displayRef.color565(0, 255, 0));       
                 
-                String s = String(p) + "%";
-                displayRef.printCentered(s, 57);
+                char pctBuf[8];
+                snprintf(pctBuf, sizeof(pctBuf), "%d%%", p);
+                displayRef.printCentered(pctBuf, 57);
                 displayRef.show();
             }
         });
@@ -295,7 +298,7 @@ public:
         time_t now = time(nullptr);
         if (now > 1600000000) { 
             timeSynced = true;
-            Serial.println("Network: NTP Time Synchronized successfully.");
+            Serial.println(F("Network: NTP Time Synchronized successfully."));
         }
     }
 
@@ -305,9 +308,13 @@ public:
         unsigned long now = millis();
         
         if (WiFi.status() != WL_CONNECTED) {
+            if (otaInitialized) {
+                ArduinoOTA.end();
+                MDNS.end();
+                otaInitialized = false;
+            }
             if (now - lastWifiCheck > 10000) { 
                 lastWifiCheck = now;
-                otaInitialized = false;
                 mqttInitialized = false; 
                 WiFi.disconnect();
                 
@@ -341,10 +348,10 @@ public:
                         client.subscribe("matrix/cmd/#");
                         client.subscribe("matrix/data/#"); 
                         publishState();
-                        Serial.println("MQTT: Connected");
+                        Serial.println(F("MQTT: Connected"));
                     }
                 } else {
-                    Serial.println("MQTT: Server not reachable (TCP Fail) - Skipping blocking connect");
+                    Serial.println(F("MQTT: Server not reachable (TCP Fail) - Skipping blocking connect"));
                 }
                 lastMqttRetry = millis(); 
             }
@@ -357,8 +364,12 @@ public:
         if (!client.connected()) return;
         if (brightnessRef > 0) client.publish("matrix/status", "ON", true);
         else client.publish("matrix/status", "OFF", true);
-        client.publish("matrix/status/brightness", String(brightnessRef).c_str(), true);
-        String appStr;
+
+        char brightBuf[8];
+        snprintf(brightBuf, sizeof(brightBuf), "%d", brightnessRef);
+        client.publish("matrix/status/brightness", brightBuf, true);
+
+        const char* appStr = "off";
         switch(currentAppRef) {
             case WORDCLOCK:   appStr = "wordclock"; break;
             case SENSORS:     appStr = "sensors"; break;
@@ -370,7 +381,7 @@ public:
             case AUTO:        appStr = "auto"; break; 
             default:          appStr = "off"; break;
         }
-        client.publish("matrix/status/app", appStr.c_str(), true);
+        client.publish("matrix/status/app", appStr, true);
     }
 };
 
