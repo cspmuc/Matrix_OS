@@ -46,11 +46,19 @@ WebManager webServer;
 MatrixNetworkManager network(currentApp, brightness, display, appSensors, configManager);
 bool isBooting = true;
 
-// --- NEU: Globale Timer für das SysInfo Overlay ---
-unsigned long sysInfoOverlayEndTime = 0;
+// --- NEU: Globale Timer für das SysInfo Overlay (millis-Überlaufsicher) ---
+bool sysInfoOverlayActive = false;
+unsigned long sysInfoOverlayStartTime = 0;
+unsigned long sysInfoOverlayDurationMs = 0;
 
 void triggerSysInfo(int durationSec) {
-    sysInfoOverlayEndTime = millis() + (durationSec * 1000UL);
+    if (durationSec <= 0) {
+        sysInfoOverlayActive = false;
+        return;
+    }
+    sysInfoOverlayStartTime = millis();
+    sysInfoOverlayDurationMs = (unsigned long)durationSec * 1000UL;
+    sysInfoOverlayActive = true;
 }
 
 struct BootLogEntry { String text; uint16_t color; };
@@ -69,8 +77,10 @@ struct OverlayMessage {
 std::deque<OverlayMessage> overlayQueue;
 bool isOverlayActive = false;
 unsigned long overlayStartTime = 0;
-unsigned long overlayEndTime = 0;
+unsigned long overlayDurationMs = 0;
 OverlayMessage currentOverlay;
+String overlayFormattedMsg;
+const String overlayFontMedium = "Medium";
 
 int overlayScrollX = 0;
 unsigned long overlayLastScrollStep = 0;
@@ -85,10 +95,11 @@ float fadeVal = 1.0;
 const float fadeStep = 0.1; 
 AppMode displayedApp = WORDCLOCK;
 bool wasOverlayActive = false;
+bool wasDebugActive = false;
 
 void queueOverlay(String msg, int durationSec, String colorName, int scrollSpeed) {
     if (currentApp == PONG || displayedApp == PONG) return; 
-    Serial.print("Overlay Queued: ");
+    Serial.print(F("Overlay Queued: "));
     Serial.println(msg);
     if (overlayQueue.size() < 5) overlayQueue.push_back({OVL_TEXT, msg, durationSec, colorName, scrollSpeed, false});
 }
@@ -101,7 +112,7 @@ void forceOverlay(String msg, int durationSec, String colorName) {
 
 void queueAnimation(OverlayType animType, int durationSec) {
     if (currentApp == PONG || displayedApp == PONG) return; 
-    Serial.println("Animation Queued");
+    Serial.println(F("Animation Queued"));
     if (overlayQueue.size() < 5) overlayQueue.push_back({animType, "", durationSec, "", 0, false});
 }
 
@@ -135,7 +146,7 @@ void status(const String& msg, uint16_t color = 0xFFFF) {
 void processAndDrawOverlay(DisplayManager& display) {
     unsigned long now = millis();
     if (isOverlayActive) { 
-        if (now > overlayEndTime) isOverlayActive = false;
+        if (now - overlayStartTime >= overlayDurationMs) isOverlayActive = false;
     }
     
     if (!isOverlayActive && !overlayQueue.empty()) {
@@ -143,11 +154,19 @@ void processAndDrawOverlay(DisplayManager& display) {
         overlayQueue.pop_front();
         isOverlayActive = true; 
         overlayStartTime = now; 
-        overlayEndTime = now + (currentOverlay.durationSec * 1000);
+        overlayDurationMs = (currentOverlay.durationSec > 0) ? ((unsigned long)currentOverlay.durationSec * 1000UL) : 1000UL;
         if (currentOverlay.type == OVL_TEXT) {
-            Serial.println("Overlay Started: " + currentOverlay.text);
-            String finalMsg = "{c:" + currentOverlay.colorName + "}" + currentOverlay.text;
-            overlayTextWidth = richTextOverlay.getTextWidth(display, finalMsg, "Medium");
+            Serial.print(F("Overlay Started: "));
+            Serial.println(currentOverlay.text);
+
+            overlayFormattedMsg = "";
+            overlayFormattedMsg.reserve(currentOverlay.colorName.length() + currentOverlay.text.length() + 4);
+            overlayFormattedMsg += "{c:";
+            overlayFormattedMsg += currentOverlay.colorName;
+            overlayFormattedMsg += "}";
+            overlayFormattedMsg += currentOverlay.text;
+
+            overlayTextWidth = richTextOverlay.getTextWidth(display, overlayFormattedMsg, overlayFontMedium);
             
             int boxH = 34;
             overlayBoxWidth = 104; 
@@ -166,7 +185,6 @@ void processAndDrawOverlay(DisplayManager& display) {
     
     if (isOverlayActive) {
         if (currentOverlay.type == OVL_TEXT) {
-            String finalMsg = "{c:" + currentOverlay.colorName + "}" + currentOverlay.text;
             int boxH = 34;
 
             display.dimRect(overlayBoxX, overlayBoxY, overlayBoxWidth, boxH); 
@@ -177,11 +195,11 @@ void processAndDrawOverlay(DisplayManager& display) {
             int textY = overlayBoxY + (boxH / 2) + 5;
             
             if (!overlayIsScrolling) { 
-                richTextOverlay.drawCentered(display, textY, finalMsg, "Medium");
+                richTextOverlay.drawCentered(display, textY, overlayFormattedMsg, overlayFontMedium);
             } else {
                 int speed = currentOverlay.scrollSpeed;
                 if (speed < 1) speed = 30; 
-                int stepDelay = 1000 / speed;
+                unsigned long stepDelay = 1000UL / speed;
                 if (now - overlayLastScrollStep >= stepDelay) {
                     overlayScrollX--;
                     overlayLastScrollStep = now;
@@ -189,26 +207,27 @@ void processAndDrawOverlay(DisplayManager& display) {
                     int totalDist = overlayBoxWidth + overlayTextWidth + 20;
                     if (overlayScrollX < (startX - totalDist)) overlayScrollX = startX;
                 }
-                richTextOverlay.drawString(display, overlayScrollX, textY, finalMsg, "Medium");
+                richTextOverlay.drawString(display, overlayScrollX, textY, overlayFormattedMsg, overlayFontMedium);
             }
             
-            int totalDur = currentOverlay.durationSec * 1000;
-            long remaining = overlayEndTime - now;
-            if (remaining > 0) {
-                int barWidth = map(remaining, 0, totalDur, 0, overlayBoxWidth - 2);
+            unsigned long elapsed = now - overlayStartTime;
+            if (overlayDurationMs > 0 && elapsed < overlayDurationMs) {
+                unsigned long remaining = overlayDurationMs - elapsed;
+                int barWidth = map((long)remaining, 0L, (long)overlayDurationMs, 0, overlayBoxWidth - 2);
                 display.drawFastHLine(overlayBoxX + 1, overlayBoxY + boxH - 2, barWidth, display.color565(200, 200, 200));
             }
         } 
         else if (currentOverlay.type == OVL_ANIM_GHOST) {
             display.dimRect(0, 0, M_WIDTH, M_HEIGHT);
             unsigned long elapsed = now - overlayStartTime;
-            int totalDur = currentOverlay.durationSec * 1000;
+            unsigned long totalDur = overlayDurationMs;
             int eyeBright = 255;
             
             if (elapsed < 300) {
-                eyeBright = map(elapsed, 0, 300, 0, 255);
-            } else if (elapsed > totalDur - 300) {
-                eyeBright = map(totalDur - elapsed, 0, 300, 0, 255);
+                eyeBright = map((long)elapsed, 0L, 300L, 0, 255);
+            } else if (totalDur > 300 && elapsed > totalDur - 300) {
+                long timeLeft = (elapsed < totalDur) ? (long)(totalDur - elapsed) : 0L;
+                eyeBright = map(timeLeft, 0L, 300L, 0, 255);
             }
             
             eyeBright = constrain(eyeBright, 0, 255);
@@ -431,10 +450,17 @@ void loop() {
              bool justTurnedOn = wasDisplayOff;
              wasDisplayOff = false;
 
+             if (sysInfoOverlayActive && (now - sysInfoOverlayStartTime >= sysInfoOverlayDurationMs)) {
+                 sysInfoOverlayActive = false;
+             }
+             bool showDebug = configManager.system.show_debug_overlay || sysInfoOverlayActive;
+             bool debugJustStarted = (!wasDebugActive && showDebug);
+             bool debugJustEnded = (wasDebugActive && !showDebug);
+
              bool overlayPending = !overlayQueue.empty();
              
              bool forceRedraw = appChanged || isOverlayActive || overlayPending || (wasOverlayActive && !isOverlayActive) ||
-                                justTurnedOn || isFading;
+                                debugJustEnded || justTurnedOn || isFading;
              
              bool screenUpdated = false;
              switch(displayedApp) {
@@ -445,7 +471,12 @@ void loop() {
                case PLASMA:      screenUpdated = appPlasma.draw(display, forceRedraw); break;
                case WEATHER:     screenUpdated = weatherApp.draw(display, forceRedraw); break;
                case PONG:        screenUpdated = appPong.draw(display, forceRedraw); break;
-               case OFF:         display.clear(); screenUpdated = true; break;
+               case OFF:
+                   if (forceRedraw) {
+                       display.clear();
+                       screenUpdated = true;
+                   }
+                   break;
              }
              
              if (isOverlayActive || overlayPending) { 
@@ -455,15 +486,14 @@ void loop() {
              }
              
              // --- NEU: Zeigt Overlay, wenn config.json es sagt ODER der MQTT Timer noch läuft ---
-             bool showDebug = configManager.system.show_debug_overlay || (now < sysInfoOverlayEndTime);
-             
              if (showDebug) {
                  static unsigned long lastDebugRedraw = 0;
-                 if (now - lastDebugRedraw >= 1000) {
+                 if (debugJustStarted || (now - lastDebugRedraw >= 1000)) {
                      screenUpdated = true;
                      lastDebugRedraw = now;
                  }
                  if (screenUpdated || forceRedraw) {
+                     display.setAppFade(1.0);
                      drawDebugOverlay(display);
                      screenUpdated = true; 
                  }
@@ -471,10 +501,14 @@ void loop() {
 
              if (screenUpdated) display.show();
              wasOverlayActive = isOverlayActive;
+             wasDebugActive = showDebug;
         } else { 
-             wasDisplayOff = true;
-             display.clear();
-             display.show(); 
+             if (!wasDisplayOff) {
+                 wasDisplayOff = true;
+                 wasDebugActive = false;
+                 display.clear();
+                 display.show();
+             }
         }
     }
     delay(1);
