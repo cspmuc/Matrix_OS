@@ -1,5 +1,7 @@
 #pragma once
+#include <LittleFS.h>
 #include "config.h"
+#include "DisplayManager.h"
 
 extern void status(const String& msg, uint16_t color);
 extern DisplayManager display; 
@@ -59,5 +61,6 @@ public:
             }
             file = root.openNextFile();
         }
+        root.close();
     }
 };

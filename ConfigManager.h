@@ -72,7 +72,16 @@ public:
             return;
         }
 
-        SpiRamJsonDocument* doc = new SpiRamJsonDocument(4096);
+        size_t jsonCap = (file.size() * 2) + 1024;
+        if (jsonCap < 4096) jsonCap = 4096;
+
+        SpiRamJsonDocument* doc = new SpiRamJsonDocument(jsonCap);
+        if (!doc) {
+            Serial.println("ConfigManager: PSRAM-Allokation fehlgeschlagen.");
+            file.close();
+            return;
+        }
+
         DeserializationError error = deserializeJson(*doc, file);
         file.close();
 
@@ -114,7 +123,7 @@ public:
         if (doc->containsKey("system")) {
             JsonObject sys = (*doc)["system"];
             system.ota_password = sys["ota_password"] | system.ota_password;
-            system.startup_brightness = sys["startup_brightness"] | system.startup_brightness; 
+            system.startup_brightness = constrain(sys["startup_brightness"] | system.startup_brightness, 0, 255); 
             system.show_debug_overlay = sys["show_debug_overlay"] | system.show_debug_overlay; // <--- NEU
         }
 
@@ -126,8 +135,12 @@ public:
             if (a.containsKey("apps") && a["apps"].is<JsonArray>()) {
                 autoMode.apps.clear(); 
                 JsonArray jsonApps = a["apps"].as<JsonArray>();
+                autoMode.apps.reserve(jsonApps.size());
                 for (JsonVariant app : jsonApps) {
-                    autoMode.apps.push_back(app.as<String>());
+                    const char* appName = app.as<const char*>();
+                    if (appName && appName[0] != '\0') {
+                        autoMode.apps.push_back(String(appName));
+                    }
                 }
             }
         }

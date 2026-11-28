@@ -2,6 +2,7 @@
 #include <ESP32-HUB75-MatrixPanel-I2S-DMA.h>
 #include <U8g2_for_Adafruit_GFX.h> 
 #include <Adafruit_GFX.h>
+#include <esp_heap_caps.h>
 #include "config.h"
 
 // --- Eigene PSRAM Canvas Klasse ---
@@ -40,7 +41,7 @@ public:
     }
     
     void drawPixel(int16_t x, int16_t y, uint16_t color) override {
-        if (x < 0 || y < 0 || x >= _width || y >= _height) return;
+        if (!buffer || x < 0 || y < 0 || x >= _width || y >= _height) return;
         buffer[y * _width + x] = applyFade(color); 
     }
     
@@ -58,7 +59,7 @@ public:
     }
     
     void drawFastVLine(int16_t x, int16_t y, int16_t h, uint16_t color) override {
-        if(x < 0 || x >= _width || y >= _height) return;
+        if(!buffer || x < 0 || x >= _width || y >= _height) return;
         if(y < 0) { h += y; y = 0; }
         if(y + h > _height) { h = _height - y; }
         if(h <= 0) return;
@@ -68,7 +69,7 @@ public:
     }
     
     void drawFastHLine(int16_t x, int16_t y, int16_t w, uint16_t color) override {
-        if(y < 0 || y >= _height || x >= _width) return;
+        if(!buffer || y < 0 || y >= _height || x >= _width) return;
         if(x < 0) { w += x; x = 0; }
         if(x + w > _width) { w = _width - x; }
         if(w <= 0) return;
@@ -120,7 +121,11 @@ public:
         if (!dma->begin()) return false;
         
         canvas = new PSRAMCanvas16(M_WIDTH, M_HEIGHT);
-        if (!canvas) return false; 
+        if (!canvas || !canvas->getBuffer()) {
+            delete canvas;
+            canvas = nullptr;
+            return false; 
+        }
         
         u8g2.begin(*canvas);                 
         u8g2.setFontMode(1); 
@@ -169,7 +174,9 @@ public:
     }
 
     void setBrightness(uint8_t b) {
-        baseBrightness = b; updateHardwareBrightness();
+        if (baseBrightness == b) return;
+        baseBrightness = b;
+        updateHardwareBrightness();
     }
 
     void updateHardwareBrightness() {
@@ -178,7 +185,7 @@ public:
     }
 
     void show() { 
-        if(canvas && dma) {
+        if(canvas && canvas->getBuffer() && dma) {
             dma->drawRGBBitmap(0, 0, canvas->getBuffer(), M_WIDTH, M_HEIGHT);
         }
     }
@@ -198,13 +205,14 @@ public:
     
     void dimRect(int x, int y, int w, int h) {
         if (!canvas) return;
+        uint16_t* buffer = canvas->getBuffer();
+        if (!buffer) return;
         
-        if (x < 0) x = 0;
-        if (y < 0) y = 0;
+        if (x < 0) { w += x; x = 0; }
+        if (y < 0) { h += y; y = 0; }
         if (x + w > M_WIDTH) w = M_WIDTH - x;
         if (y + h > M_HEIGHT) h = M_HEIGHT - y;
-        
-        uint16_t* buffer = canvas->getBuffer();
+        if (w <= 0 || h <= 0) return;
         
         for (int j = y; j < y + h; j++) {
             for (int i = x; i < x + w; i++) {
@@ -255,7 +263,10 @@ public:
         u8g2.print(text);
     }
 
-    uint16_t color565(uint8_t r, uint8_t g, uint8_t b) { return dma->color565(r, g, b); }
+    uint16_t color565(uint8_t r, uint8_t g, uint8_t b) {
+        if (dma) return dma->color565(r, g, b);
+        return ((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3);
+    }
     
     uint16_t colorHSV(long hue, uint8_t sat, uint8_t val) {
         uint8_t r, g, b;
@@ -277,6 +288,6 @@ public:
               default: r = val; g = base; b = val - part; break;
             }
         }
-        return dma->color565(r, g, b);
+        return color565(r, g, b);
     }
 };

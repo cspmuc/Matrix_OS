@@ -49,6 +49,7 @@ const char PONG_HTML[] PROGMEM = R"rawliteral(
   </style>
   <script>
     let player = 0;
+    let isSplit = false;
     
     function send(cmd, p) { 
         fetch('/pong_ctrl?cmd=' + cmd + '&p=' + p).catch(e => console.log(e)); 
@@ -62,14 +63,18 @@ const char PONG_HTML[] PROGMEM = R"rawliteral(
         let cancelFS = doc.exitFullscreen || doc.mozCancelFullScreen || doc.webkitExitFullscreen || doc.msExitFullscreen;
         
         if(!doc.fullscreenElement && !doc.mozFullScreenElement && !doc.webkitFullscreenElement && !doc.msFullscreenElement) {
-            requestFS.call(docEl).catch(err => console.log(err));
+            if (requestFS) {
+                let p = requestFS.call(docEl);
+                if (p && p.catch) p.catch(err => console.log(err));
+            }
         } else {
-            cancelFS.call(doc);
+            if (cancelFS) cancelFS.call(doc);
         }
     }
     
     function joinSingle(p) {
       player = p;
+      isSplit = false;
       send('join', p);
       document.getElementById('setup').style.display = 'none';
       document.getElementById('game-single').style.display = 'flex';
@@ -81,6 +86,7 @@ const char PONG_HTML[] PROGMEM = R"rawliteral(
     }
     
     function joinSplit() {
+      isSplit = true;
       send('join', 1);
       setTimeout(function() { send('join', 2); }, 150);
       document.getElementById('setup').style.display = 'none';
@@ -90,11 +96,37 @@ const char PONG_HTML[] PROGMEM = R"rawliteral(
     function setupBtn(id, cmdDown, cmdUp, targetPlayer) {
         let btn = document.getElementById(id);
         if(!btn) return;
-        btn.addEventListener('touchstart', function(e) { e.preventDefault(); send(cmdDown, targetPlayer()); });
-        btn.addEventListener('touchend', function(e) { e.preventDefault(); send(cmdUp, targetPlayer()); });
-        btn.addEventListener('mousedown', function(e) { e.preventDefault(); send(cmdDown, targetPlayer()); });
-        btn.addEventListener('mouseup', function(e) { e.preventDefault(); send(cmdUp, targetPlayer()); });
+        let pressed = false;
+        let onDown = function(e) {
+            e.preventDefault();
+            if (!pressed) {
+                pressed = true;
+                send(cmdDown, targetPlayer());
+            }
+        };
+        let onUp = function(e) {
+            if (e) e.preventDefault();
+            if (pressed) {
+                pressed = false;
+                send(cmdUp, targetPlayer());
+            }
+        };
+        btn.addEventListener('touchstart', onDown);
+        btn.addEventListener('touchend', onUp);
+        btn.addEventListener('touchcancel', onUp);
+        btn.addEventListener('mousedown', onDown);
+        btn.addEventListener('mouseup', onUp);
+        btn.addEventListener('mouseleave', onUp);
     }
+
+    window.addEventListener('blur', function() {
+        if (isSplit) {
+            send('stop', 1);
+            send('stop', 2);
+        } else if (player > 0) {
+            send('stop', player);
+        }
+    });
     
     window.onload = function() {
         // Setup für Single-Screen
@@ -177,7 +209,7 @@ private:
         return cleanName;
     }
 
-    void drawUploadStats(String filename, size_t current, bool isError = false) {
+    void drawUploadStats(const String& filename, size_t current, bool isError = false) {
         if (!isError && (millis() - lastDrawTime < 100)) return;
         lastDrawTime = millis();
         display.clear();
@@ -194,10 +226,10 @@ private:
             display.setTextColor(display.color565(150, 150, 150)); 
             display.printCentered(shortName, 35);
             display.setTextColor(display.color565(255, 255, 255)); 
-            String sizeStr;
-            if (current < 1024) sizeStr = String(current) + " B";
-            else sizeStr = String(current / 1024) + " KB";
-            display.printCentered(sizeStr, 55);
+            char sizeBuf[16];
+            if (current < 1024) snprintf(sizeBuf, sizeof(sizeBuf), "%u B", (unsigned int)current);
+            else snprintf(sizeBuf, sizeof(sizeBuf), "%u KB", (unsigned int)(current / 1024));
+            display.printCentered(sizeBuf, 55);
         }
         display.show();
     }
@@ -262,6 +294,7 @@ public:
                     file = root.openNextFile();
                     yield(); 
                 }
+                root.close();
             }
             server.sendContent(F("</table></body></html>"));
             server.sendContent(""); 
@@ -270,6 +303,7 @@ public:
         server.on("/editor", HTTP_GET, [this]() {
             if (!server.hasArg("file")) { server.send(400, "text/plain", "Fehler: Keine Datei"); return; }
             String filename = server.arg("file");
+            if (!filename.startsWith("/")) filename = "/" + filename;
             if (!LittleFS.exists(filename)) { server.send(404, "text/plain", "Fehler: Datei nicht gefunden."); return; }
 
             server.setContentLength(CONTENT_LENGTH_UNKNOWN);
@@ -285,8 +319,22 @@ public:
 
             File f = LittleFS.open(filename, "r");
             if (f) {
-                while(f.available()) {
-                    server.sendContent(f.readStringUntil('\n') + "\n");
+                uint8_t rawBuf[128];
+                char escBuf[641]; // 128 * max. 5 Bytes ("&amp;") + Nullterminator
+                while (f.available()) {
+                    size_t n = f.read(rawBuf, sizeof(rawBuf));
+                    size_t outIdx = 0;
+                    for (size_t i = 0; i < n; i++) {
+                        char c = (char)rawBuf[i];
+                        if (c == '&') { memcpy(escBuf + outIdx, "&amp;", 5); outIdx += 5; }
+                        else if (c == '<') { memcpy(escBuf + outIdx, "&lt;", 4); outIdx += 4; }
+                        else if (c == '>') { memcpy(escBuf + outIdx, "&gt;", 4); outIdx += 4; }
+                        else if (c != '\0') { escBuf[outIdx++] = c; }
+                    }
+                    if (outIdx > 0) {
+                        escBuf[outIdx] = '\0';
+                        server.sendContent(escBuf);
+                    }
                     yield(); 
                 }
                 f.close();
@@ -302,6 +350,7 @@ public:
         server.on("/edit", HTTP_POST, [this]() {
             if (!server.hasArg("file") || !server.hasArg("content")) { server.send(400, "text/plain", "Fehler: Fehlende Parameter."); return; }
             String filename = server.arg("file");
+            if (!filename.startsWith("/")) filename = "/" + filename;
             String content = server.arg("content");
             File f = LittleFS.open(filename, "w"); 
             if (f) {
@@ -451,7 +500,12 @@ public:
             String path = server.uri();
             if (LittleFS.exists(path)) {
                 File file = LittleFS.open(path, "r");
-                server.streamFile(file, "application/octet-stream"); file.close();
+                if (file) {
+                    server.streamFile(file, "application/octet-stream");
+                    file.close();
+                } else {
+                    server.send(500, "text/plain", "Error opening file");
+                }
             } else server.send(404, "text/plain", "File not found");
         });
 
