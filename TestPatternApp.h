@@ -2,8 +2,17 @@
 #include "App.h"
 
 class TestPatternApp : public App {
+private:
+    bool drawnOnce = false;
+
 public:
+    void onActive() override {
+        drawnOnce = false;
+    }
+
     bool draw(DisplayManager& display, bool force) override {
+        if (!force && drawnOnce) return false;
+
         display.clear(); 
         for (int x = 0; x < M_WIDTH; x++) {
             uint8_t val = (x * 255) / (M_WIDTH - 1);
@@ -17,6 +26,8 @@ public:
             long hue = (x * 65536L) / M_WIDTH;
             display.drawFastVLine(x, 56, 8, display.colorHSV(hue, 255, 255));
         }
+
+        drawnOnce = true;
         return true;
     }
 };

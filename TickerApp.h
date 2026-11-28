@@ -9,37 +9,74 @@ private:
     int scrollX = M_WIDTH;
     int totalWidth = -1;
     unsigned long lastScrollTime = 0;
-    int scrollDelay = 30; 
+    unsigned long lastAnimTime = 0;
+    unsigned long scrollDelay = 30UL;
+    const unsigned long ANIM_FRAME_DELAY = 50UL;
+    bool hasAnimation = false;
+    bool dirty = true;
+
+    const String fontMedium = "Medium";
+
+    void updateAnimationFlag() {
+        hasAnimation = (message.indexOf("{la:") != -1 || message.indexOf("{an:") != -1);
+    }
 
 public:
+    TickerApp() {
+        updateAnimationFlag();
+    }
+
+    void onActive() override {
+        unsigned long now = millis();
+        lastScrollTime = now;
+        lastAnimTime = now;
+        dirty = true;
+    }
+
     bool draw(DisplayManager& display, bool force) override {
-        display.clear(); // Ticker muss immer clean sein
+        unsigned long now = millis();
+        bool needsRedraw = force || dirty;
 
         if (totalWidth == -1) {
-            totalWidth = richText.getTextWidth(display, message, "Medium");
+            totalWidth = richText.getTextWidth(display, message, fontMedium);
             scrollX = M_WIDTH;
-            lastScrollTime = millis();
-        }
-
-        richText.drawString(display, scrollX, 38, message, "Medium");
-
-        if (millis() - lastScrollTime >= scrollDelay) {
+            lastScrollTime = now;
+            lastAnimTime = now;
+            needsRedraw = true;
+        } else if (now - lastScrollTime >= scrollDelay) {
             scrollX--; 
-            lastScrollTime = millis();
+            lastScrollTime = now;
             if (scrollX < -totalWidth) {
                 scrollX = M_WIDTH;
             }
+            needsRedraw = true;
         }
-        return true; // Immer Update nötig
+
+        if (hasAnimation && (now - lastAnimTime >= ANIM_FRAME_DELAY)) {
+            needsRedraw = true;
+        }
+
+        if (!needsRedraw) return false;
+
+        display.clear(); // Ticker muss immer clean sein
+        richText.drawString(display, scrollX, 38, message, fontMedium);
+
+        if (hasAnimation) {
+            lastAnimTime = now;
+        }
+        dirty = false;
+        return true;
     }
     
-    void setMessage(String msg) {
+    void setMessage(const String& msg) {
         message = msg;
         totalWidth = -1; 
-        scrollX = M_WIDTH; 
+        scrollX = M_WIDTH;
+        updateAnimationFlag();
+        dirty = true;
     }
     
     void setSpeed(int delayMs) {
-        scrollDelay = delayMs;
+        scrollDelay = (delayMs < 10) ? 10UL : (unsigned long)delayMs;
     }
 };
