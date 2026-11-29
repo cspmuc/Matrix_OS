@@ -2,6 +2,9 @@
 #include <math.h>
 #include <vector>
 #include <deque>
+#include <esp_heap_caps.h>
+#include <esp_wifi.h>
+#include "qrcode.h"
 #include "config.h"
 
 #include "DisplayManager.h"
@@ -46,6 +49,421 @@ WebManager webServer;
 MatrixNetworkManager network(currentApp, brightness, display, appSensors, configManager);
 bool isBooting = true;
 
+struct BootLogEntry { String text; uint16_t color; };
+std::vector<BootLogEntry> bootLogs; 
+int bootLogCounter = 1;
+
+// --- Standard-Vorlage für /config.json im Flash (falls LittleFS frisch formatiert wurde) ---
+const char DEFAULT_CONFIG_JSON[] PROGMEM = R"rawliteral({
+  "network": {
+    "hostname": "MatrixOS",
+    "wifi_ssid": "DEIN_WLAN",
+    "wifi_pass": "DEIN_PASSWORT",
+    "use_static_ip": false,
+    "static_ip": "192.168.178.222",
+    "static_subnet": "255.255.255.0",
+    "static_gateway": "192.168.178.1",
+    "static_dns": "192.168.178.1"
+  },
+  "mqtt": {
+    "server": "192.168.178.222",
+    "port": 1883,
+    "user": "",
+    "pass": ""
+  },
+  "time": {
+    "ntp_server": "pool.ntp.org",
+    "timezone": "CET-1CEST,M3.5.0/02:00:00,M10.5.0/03:00:00"
+  },
+  "system": {
+    "ota_password": "otaflash",
+    "startup_brightness": 150,
+    "show_debug_overlay": false
+  },
+  "auto": {
+    "enabled": true,
+    "wordclock_duration_sec": 20,
+    "apps": ["wordclock", "sensors", "weather", "plasma"]
+  }
+}
+)rawliteral";
+
+// --- Event-Flag & temporärer PSRAM-Zeiger für den AP-Setup-Modus ---
+static volatile bool apEvApStart = false;
+
+static constexpr int AP_QR_MAX_SIZE = 37;
+static uint8_t* apQrMatrix = nullptr;
+static int apQrSize = 0;
+static int apTextX = 4;
+
+static void apWifiEventHandler(WiFiEvent_t event, WiFiEventInfo_t info) {
+    (void)info;
+    switch (event) {
+        case ARDUINO_EVENT_WIFI_AP_START:
+            apEvApStart = true;
+            Serial.println(F("[WiFi Evt] AP_START"));
+            break;
+        case ARDUINO_EVENT_WIFI_AP_STACONNECTED:
+            Serial.println(F("[WiFi Evt] AP_STACONNECTED"));
+            break;
+        case ARDUINO_EVENT_WIFI_AP_STAIPASSIGNED:
+            Serial.println(F("[WiFi Evt] AP_STAIPASSIGNED"));
+            break;
+        case ARDUINO_EVENT_WIFI_AP_STADISCONNECTED:
+            Serial.println(F("[WiFi Evt] AP_STADISCONNECTED"));
+            break;
+        default:
+            break;
+    }
+}
+
+static bool waitForApEvent(volatile bool& flag, unsigned long timeoutMs) {
+    unsigned long start = millis();
+    while (!flag && (millis() - start < timeoutMs)) {
+        delay(10);
+    }
+    return flag;
+}
+
+static void apStatus(const String& msg, uint16_t color = 0xFFFF) {
+    Serial.print(F("[AP] "));
+    Serial.println(msg);
+
+    bootLogs.push_back({msg, color});
+    if (bootLogs.size() > 8) bootLogs.erase(bootLogs.begin());
+
+    display.setAppFade(1.0);
+    display.clear();
+    display.setFont(NULL);
+    display.setTextSize(1);
+
+    int y = 0;
+    for (const auto& entry : bootLogs) {
+        display.setTextColor(entry.color);
+        display.setCursor(1, y);
+        display.print(entry.text);
+        y += 8;
+    }
+    display.show();
+}
+
+static void apQrCallback(esp_qrcode_handle_t qrcode) {
+    if (!apQrMatrix) {
+        apQrSize = 0;
+        return;
+    }
+    apQrSize = esp_qrcode_get_size(qrcode);
+    if (apQrSize > AP_QR_MAX_SIZE) apQrSize = AP_QR_MAX_SIZE;
+    for (int y = 0; y < apQrSize; y++) {
+        for (int x = 0; x < apQrSize; x++) {
+            apQrMatrix[y * AP_QR_MAX_SIZE + x] = esp_qrcode_get_module(qrcode, x, y) ? 1 : 0;
+        }
+    }
+}
+
+void updateApHttpCounter(uint32_t httpCount) {
+    display.setAppFade(1.0);
+    display.fillRect(apTextX, 28, M_WIDTH - apTextX, 8, 0x0000);
+    display.setFont(NULL);
+    display.setTextSize(1);
+    display.setCursor(apTextX, 28);
+    display.setTextColor(display.color565(140, 140, 140));
+    display.print(F("HTTP:"));
+    display.setTextColor(httpCount > 0 ? display.color565(255, 210, 0) : display.color565(120, 120, 120));
+    display.print(httpCount);
+    display.show();
+}
+
+void drawApSetupScreen(bool clientConnected, int apChannel, int txDbm, uint32_t httpCount = 0) {
+    const char* qrPayload = clientConnected
+        ? "http://192.168.4.1/editor?file=/config.json"
+        : "WIFI:T:WPA;S:MOSS;P:matrixos;;";
+
+    apQrSize = 0;
+    apQrMatrix = (uint8_t*)heap_caps_malloc(AP_QR_MAX_SIZE * AP_QR_MAX_SIZE, MALLOC_CAP_SPIRAM);
+    if (apQrMatrix) {
+        esp_qrcode_config_t cfg = ESP_QRCODE_CONFIG_DEFAULT();
+        cfg.display_func = apQrCallback;
+        esp_qrcode_generate(&cfg, qrPayload);
+    }
+
+    display.setAppFade(1.0);
+    display.clear();
+
+    apTextX = 4;
+    if (apQrSize > 0 && apQrMatrix) {
+        // Exakt 1:1 pixelgenau (1 LED = 1 QR-Modul) für zuverlässiges Scannen auf der Matrix
+        const int border = 3;
+        int offsetX = 5;
+        int offsetY = (M_HEIGHT - apQrSize) / 2;
+
+        display.fillRect(offsetX - border, offsetY - border, apQrSize + (border * 2), apQrSize + (border * 2), 0xFFFF);
+
+        for (int y = 0; y < apQrSize; y++) {
+            for (int x = 0; x < apQrSize; x++) {
+                if (apQrMatrix[y * AP_QR_MAX_SIZE + x]) {
+                    display.drawPixel(offsetX + x, offsetY + y, 0x0000);
+                }
+            }
+        }
+        apTextX = offsetX + apQrSize + border + 5;
+    }
+
+    if (apQrMatrix) {
+        heap_caps_free(apQrMatrix);
+        apQrMatrix = nullptr;
+    }
+
+    display.setFont(NULL);
+    display.setTextSize(1);
+
+    if (!clientConnected) {
+        display.setTextColor(display.color565(0, 220, 255));
+        display.setCursor(apTextX, 3);
+        display.print(F("AP CH")); display.print(apChannel);
+        display.print(F(" ")); display.print(txDbm); display.print(F("dB"));
+
+        display.setTextColor(display.color565(140, 140, 140));
+        display.setCursor(apTextX, 16);
+        display.print(F("SSID:"));
+        display.setTextColor(display.color565(255, 255, 255));
+        display.print(F("MOSS"));
+
+        display.setTextColor(display.color565(140, 140, 140));
+        display.setCursor(apTextX, 29);
+        display.print(F("PASS:"));
+        display.setTextColor(display.color565(255, 210, 0));
+        display.setCursor(apTextX, 39);
+        display.print(F("matrixos"));
+
+        display.setTextColor(display.color565(90, 90, 90));
+        display.setCursor(apTextX, 55);
+        display.print(F("DN:Reboot"));
+    } else {
+        display.setTextColor(display.color565(0, 255, 100));
+        display.setCursor(apTextX, 3);
+        display.print(F("ONLINE CH")); display.print(apChannel);
+
+        display.setTextColor(display.color565(0, 220, 255));
+        display.setCursor(apTextX, 15);
+        display.print(F("192.168.4.1"));
+
+        display.setCursor(apTextX, 28);
+        display.setTextColor(display.color565(140, 140, 140));
+        display.print(F("HTTP:"));
+        display.setTextColor(httpCount > 0 ? display.color565(255, 210, 0) : display.color565(120, 120, 120));
+        display.print(httpCount);
+
+        display.setTextColor(display.color565(255, 255, 255));
+        display.setCursor(apTextX, 41);
+        display.print(F("QR:Config"));
+
+        display.setTextColor(display.color565(90, 90, 90));
+        display.setCursor(apTextX, 55);
+        display.print(F("DN:Reboot"));
+    }
+
+    display.show();
+}
+
+bool waitForApButton(unsigned long windowMs) {
+    unsigned long start = millis();
+    int lastBarW = -1;
+
+    while (millis() - start < windowMs) {
+        if (digitalRead(BTN_UP_PIN) == LOW) {
+            delay(30);
+            if (digitalRead(BTN_UP_PIN) == LOW) {
+                return true;
+            }
+        }
+
+        unsigned long elapsed = millis() - start;
+        unsigned long remaining = (elapsed < windowMs) ? (windowMs - elapsed) : 0UL;
+        int barW = map((long)remaining, 0L, (long)windowMs, 0, 98);
+
+        if (barW != lastBarW) {
+            lastBarW = barW;
+            display.setAppFade(1.0);
+            display.clear();
+            display.setFont(NULL);
+            display.setTextSize(1);
+            display.setTextColor(display.color565(255, 210, 0));
+            display.setCursor(19, 20);
+            display.print(F("Press UP for AP"));
+
+            display.drawRect(14, 36, 100, 8, display.color565(100, 100, 100));
+            if (barW > 0) {
+                display.fillRect(15, 37, barW, 6, display.color565(0, 220, 255));
+            }
+            display.show();
+        }
+        delay(20);
+    }
+    return false;
+}
+
+static void apHaltWaitReboot(const char* errLine) {
+    apStatus(errLine, display.color565(255, 40, 40));
+    apStatus("Press DOWN->Reboot", display.color565(255, 165, 0));
+    while (true) {
+        if (digitalRead(BTN_DOWN_PIN) == LOW) {
+            delay(50);
+            if (digitalRead(BTN_DOWN_PIN) == LOW) ESP.restart();
+        }
+        delay(20);
+    }
+}
+
+void runApSetupMode(bool fsMounted) {
+    isBooting = false;
+    bootLogs.clear();
+
+    // Reduzierte Helligkeit für sauberen 1:1-QR-Scan ohne Überstrahlen
+    display.setBrightness(90);
+    display.setAppFade(1.0);
+
+    // Event-Handler strikt VOR der ersten Wi-Fi-Initialisierung registrieren
+    WiFi.onEvent(apWifiEventHandler);
+
+    // Falls LittleFS frisch formatiert wurde: Initiale /config.json anlegen
+    if (fsMounted && !LittleFS.exists("/config.json")) {
+        File f = LittleFS.open("/config.json", "w");
+        if (f) {
+            f.print(FPSTR(DEFAULT_CONFIG_JSON));
+            f.close();
+            apStatus("Default config OK", display.color565(0, 255, 100));
+        }
+    }
+
+    // Direkter SoftAP-Start ohne vorherigen STA-Scan (vermeidet Arduino-ESP32 3.3.x STA->AP Bug)
+    const int targetChannel = 6;
+    apEvApStart = false;
+    WiFi.persistent(false);
+
+    apStatus("1.AP mode init...", display.color565(0, 220, 255));
+    if (!WiFi.mode(WIFI_AP)) {
+        apHaltWaitReboot("ERR: WiFi.mode(AP)");
+    }
+
+    apStatus("2.SoftAP CH6...", display.color565(0, 220, 255));
+    if (!WiFi.softAP("MOSS", "matrixos", targetChannel, 0, 4)) {
+        apHaltWaitReboot("ERR: softAP() FAIL");
+    }
+
+    if (!waitForApEvent(apEvApStart, 3000UL)) {
+        apHaltWaitReboot("ERR: AP_START TMO");
+    }
+
+    // Nach AP_START: Power-Save aus, 15 dBm (MatrixPortal-S3-Empfehlung, vermeidet 20dBm-Verzerrung)
+    esp_wifi_set_ps(WIFI_PS_NONE);
+    esp_wifi_set_max_tx_power(60); // 60 * 0.25 dBm = 15.0 dBm
+
+    int8_t actualTxRaw = 0;
+    esp_wifi_get_max_tx_power(&actualTxRaw);
+    int actualTxDbm = actualTxRaw / 4;
+
+    wifi_config_t actualCfg;
+    memset(&actualCfg, 0, sizeof(actualCfg));
+    int actualChannel = targetChannel;
+    if (esp_wifi_get_config(WIFI_IF_AP, &actualCfg) == ESP_OK && actualCfg.ap.channel > 0) {
+        actualChannel = actualCfg.ap.channel;
+    }
+
+    char txBuf[22];
+    snprintf(txBuf, sizeof(txBuf), "3.TX:%d.%ddB CH%d",
+             actualTxRaw / 4,
+             (actualTxRaw % 4) * 25 / 10,
+             actualChannel);
+    apStatus(txBuf, display.color565(0, 255, 100));
+
+    // SoftAP-IP abwarten (Standard 192.168.4.1 ohne redundanten DHCP-Neustart)
+    IPAddress expectedIP(192, 168, 4, 1);
+    IPAddress apIP(0, 0, 0, 0);
+    unsigned long ipStart = millis();
+    while (millis() - ipStart < 3000UL) {
+        apIP = WiFi.softAPIP();
+        if (apIP != IPAddress(0, 0, 0, 0)) break;
+        delay(20);
+    }
+
+    if (apIP != expectedIP) {
+        IPAddress apMask(255, 255, 255, 0);
+        WiFi.softAPConfig(expectedIP, expectedIP, apMask);
+        ipStart = millis();
+        while (millis() - ipStart < 3000UL) {
+            apIP = WiFi.softAPIP();
+            if (apIP == expectedIP) break;
+            delay(20);
+        }
+    }
+
+    if (apIP == IPAddress(0, 0, 0, 0)) {
+        apHaltWaitReboot("ERR: No AP IP!");
+    }
+    apStatus("4.IP:" + apIP.toString(), display.color565(0, 255, 100));
+
+    webServer.setApSetupMode(true);
+    webServer.begin();
+    apStatus("5.WebSrv READY", display.color565(0, 255, 100));
+
+    // Kurze Lesepause (1,5 s) für Status-Log
+    unsigned long pauseStart = millis();
+    while (millis() - pauseStart < 1500UL) {
+        webServer.handle();
+        if (digitalRead(BTN_DOWN_PIN) == LOW) {
+            delay(50);
+            if (digitalRead(BTN_DOWN_PIN) == LOW) ESP.restart();
+        }
+        delay(10);
+    }
+
+    bootLogs.clear();
+    bootLogs.shrink_to_fit();
+
+    bool lastClientConnected = (WiFi.softAPgetStationNum() > 0);
+    uint32_t lastHttpCount = webServer.getApHttpCount();
+    drawApSetupScreen(lastClientConnected, actualChannel, actualTxDbm, lastHttpCount);
+
+    unsigned long lastCheck = 0;
+    while (true) {
+        webServer.handle();
+
+        unsigned long now = millis();
+        if (now - lastCheck >= 250UL) {
+            lastCheck = now;
+            bool clientConnected = (WiFi.softAPgetStationNum() > 0);
+            uint32_t httpCount = webServer.getApHttpCount();
+            if (clientConnected != lastClientConnected) {
+                lastClientConnected = clientConnected;
+                lastHttpCount = httpCount;
+                drawApSetupScreen(clientConnected, actualChannel, actualTxDbm, httpCount);
+            } else if (clientConnected && httpCount != lastHttpCount) {
+                lastHttpCount = httpCount;
+                updateApHttpCounter(httpCount);
+            }
+        }
+
+        // Notausgang: DOWN-Button startet ESP32 neu
+        if (digitalRead(BTN_DOWN_PIN) == LOW) {
+            delay(50);
+            if (digitalRead(BTN_DOWN_PIN) == LOW) {
+                display.clear();
+                display.setFont(NULL);
+                display.setTextSize(1);
+                display.setTextColor(display.color565(255, 165, 0));
+                display.setCursor(34, 28);
+                display.print(F("Rebooting..."));
+                display.show();
+                delay(300);
+                ESP.restart();
+            }
+        }
+
+        delay(1);
+    }
+}
+
 // --- NEU: Globale Timer für das SysInfo Overlay (millis-Überlaufsicher) ---
 bool sysInfoOverlayActive = false;
 unsigned long sysInfoOverlayStartTime = 0;
@@ -60,10 +478,6 @@ void triggerSysInfo(int durationSec) {
     sysInfoOverlayDurationMs = (unsigned long)durationSec * 1000UL;
     sysInfoOverlayActive = true;
 }
-
-struct BootLogEntry { String text; uint16_t color; };
-std::vector<BootLogEntry> bootLogs; 
-int bootLogCounter = 1;
 
 struct OverlayMessage { 
     OverlayType type; 
@@ -261,6 +675,9 @@ void drawDebugOverlay(DisplayManager& display);
 
 void setup() {
   Serial.begin(115200);
+  pinMode(BTN_UP_PIN, INPUT_PULLUP);
+  pinMode(BTN_DOWN_PIN, INPUT_PULLUP);
+
   if (!display.begin()) while(1);
   
   status("Check Storage...", display.color565(255, 255, 255));
@@ -276,6 +693,11 @@ void setup() {
       brightness = configManager.system.startup_brightness; 
       status("Load Icons...", display.color565(255, 255, 0));
       iconManager.begin();
+  }
+
+  // 3-Sekunden-Fenster für den Setup-AP-Modus (UP-Button)
+  if (waitForApButton(3000UL)) {
+      runApSetupMode(fsMounted);
   }
   
   status("Connect WiFi...", display.color565(255, 255, 255));

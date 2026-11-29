@@ -22,6 +22,10 @@
 #define LAT_PIN 47
 #define OE_PIN  14
 
+// Hardware Buttons (Adafruit MatrixPortal ESP32-S3, aktiv LOW mit INPUT_PULLUP)
+#define BTN_UP_PIN   6
+#define BTN_DOWN_PIN 7
+
 // --- APP DEFINITIONEN ---
 enum AppMode { WORDCLOCK, SENSORS, TESTPATTERN, TICKER, PLASMA, WEATHER, PONG, OFF, AUTO };
 // --- OVERLAY DEFINITIONEN (NEU) ---

@@ -189,6 +189,8 @@ private:
     size_t uploadBytesWritten = 0;
     unsigned long lastDrawTime = 0;
     bool uploadError = false;
+    bool apSetupMode = false;
+    uint32_t apHttpCount = 0;
 
     String sanitizeFilename(String filename) {
         int lastSlash = filename.lastIndexOf('/');
@@ -237,8 +239,23 @@ private:
 public:
     WebManager() : server(80) {}
 
+    void setApSetupMode(bool enabled) {
+        apSetupMode = enabled;
+        apHttpCount = 0;
+    }
+
+    uint32_t getApHttpCount() const {
+        return apHttpCount;
+    }
+
     void begin() {
         server.on("/", HTTP_GET, [this]() {
+            if (apSetupMode) {
+                apHttpCount++;
+                Serial.println(F("[AP HTTP] Root / opened"));
+                server.sendHeader("Connection", "close");
+            }
+
             String path = "/";
             if (server.hasArg("dir")) path = server.arg("dir");
             if (!path.startsWith("/")) path = "/" + path;
@@ -301,9 +318,17 @@ public:
         });
 
         server.on("/editor", HTTP_GET, [this]() {
+            if (apSetupMode) {
+                apHttpCount++;
+                server.sendHeader("Connection", "close");
+            }
             if (!server.hasArg("file")) { server.send(400, "text/plain", "Fehler: Keine Datei"); return; }
             String filename = server.arg("file");
             if (!filename.startsWith("/")) filename = "/" + filename;
+            if (apSetupMode) {
+                Serial.print(F("[AP HTTP] Editor opened: "));
+                Serial.println(filename);
+            }
             if (!LittleFS.exists(filename)) { server.send(404, "text/plain", "Fehler: Datei nicht gefunden."); return; }
 
             server.setContentLength(CONTENT_LENGTH_UNKNOWN);
@@ -348,6 +373,10 @@ public:
         });
 
         server.on("/edit", HTTP_POST, [this]() {
+            if (apSetupMode) {
+                apHttpCount++;
+                server.sendHeader("Connection", "close");
+            }
             if (!server.hasArg("file") || !server.hasArg("content")) { server.send(400, "text/plain", "Fehler: Fehlende Parameter."); return; }
             String filename = server.arg("file");
             if (!filename.startsWith("/")) filename = "/" + filename;
@@ -362,6 +391,7 @@ public:
         });
 
         server.on("/reboot", HTTP_POST, [this]() {
+            server.sendHeader("Connection", "close");
             server.setContentLength(CONTENT_LENGTH_UNKNOWN);
             server.send(200, "text/html", "");
             server.sendContent(F("<html><head><meta charset='utf-8'><meta http-equiv='refresh' content='7; url=/'></head>"));
@@ -497,6 +527,7 @@ public:
         });
 
         server.onNotFound([this]() {
+            if (apSetupMode) server.sendHeader("Connection", "close");
             String path = server.uri();
             if (LittleFS.exists(path)) {
                 File file = LittleFS.open(path, "r");
@@ -506,7 +537,9 @@ public:
                 } else {
                     server.send(500, "text/plain", "Error opening file");
                 }
-            } else server.send(404, "text/plain", "File not found");
+                return;
+            }
+            server.send(404, "text/plain", "File not found");
         });
 
         server.begin();
